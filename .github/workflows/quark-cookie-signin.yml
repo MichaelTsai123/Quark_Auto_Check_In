@@ -2,7 +2,7 @@ name: 夸克網盤 Cookie 簽到
 on:
   workflow_dispatch:
   schedule:
-    - cron: "10 1 * * *"
+    - cron: "0 20 * * *"
 jobs:
   signin:
     runs-on: ubuntu-latest
