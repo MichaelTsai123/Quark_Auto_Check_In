@@ -4,8 +4,20 @@ if not cookie:
     print("缺少 QUARK_COOKIE"); sys.exit(1)
 h = {"content-type": "application/json", "cookie": cookie, "user-agent": "Mozilla/5.0"}
 q = {"pr": "ucpro", "fr": "pc", "uc_param_str": ""}
-info = requests.get("https://drive-m.quark.cn/1/clouddrive/capacity/growth/info", params=q, headers=h, timeout=30).json()
-print("growth/info:", info.get("message"), info.get("code"))
+info = {}
+for host in ("drive-m.quark.cn", "drive-pc.quark.cn"):
+    try:
+        resp = requests.get(f"https://{host}/1/clouddrive/capacity/growth/info", params=q, headers=h, timeout=30)
+        print(f"DEBUG {host} growth/info HTTP {resp.status_code}: {resp.text[:500]}")
+        parsed = resp.json()
+    except Exception as e:
+        print(f"DEBUG {host} growth/info error: {type(e).__name__}: {e}")
+        continue
+    print(f"growth/info {host}:", parsed.get("message"), parsed.get("code"))
+    if parsed.get("data") and not info.get("data"):
+        info = parsed
+    elif not info:
+        info = parsed
 data = info.get("data")
 if not data:
     print("Cookie 可能失效"); sys.exit(1)
