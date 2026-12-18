@@ -94,13 +94,18 @@ def parse_account(entry: str, index: int) -> dict[str, str]:
             raise ConfigError(f"第 {index} 个账号存在无效字段：{field}")
         key, value = field.split("=", 1)
         key = key.strip().lower()
+        value = value.strip()
         for name, aliases in PARAM_ALIASES.items():
             if key in aliases:
+                # Keep the original ``_wg`` name as well, so a field-only
+                # entry can be sent back with the names it was captured
+                # with instead of being renamed to kps/sign/vcode.
+                account[key] = value
                 key = name
                 break
         if not key:
             raise ConfigError(f"第 {index} 个账号存在空字段名")
-        account[key] = value.strip()
+        account[key] = value
     if account.get("url"):
         for key, value in extract_params(account["url"]).items():
             if value and not account.get(key):
@@ -116,6 +121,19 @@ def parse_account(entry: str, index: int) -> dict[str, str]:
         )
     account.setdefault("user", f"账号{index}")
     return account
+
+
+def describe_account_format(account: dict[str, str]) -> str:
+    """Describe an account's format using parameter names only, never values."""
+    if account.get("url"):
+        names = [
+            part.split("=", 1)[0]
+            for part in urlparse(account["url"]).query.split("&")
+            if part
+        ]
+        return f"完整抓包网址（参数名：{', '.join(names)}）"
+    names = sorted(key for key in account if key != "user")
+    return f"字段参数（{', '.join(names)}）"
 
 
 def _api_error_message(payload: dict, fallback: str) -> str:
@@ -138,7 +156,20 @@ class Quark:
         timeout: int = 20,
     ) -> None:
         self.account = account
-        self.session = session or requests.Session()
+        if session is None:
+            session = requests.Session()
+            session.headers.update(
+                {
+                    "User-Agent": (
+                        "Mozilla/5.0 (Linux; Android 13; zh-cn) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) "
+                        "Chrome/116.0.0.0 Mobile Safari/537.36"
+                    ),
+                    "Accept": "application/json",
+                    "Referer": "https://pan.quark.cn/",
+                }
+            )
+        self.session = session
         self.timeout = timeout
 
     @staticmethod
@@ -152,15 +183,15 @@ class Quark:
         return f"{size:.2f} {units[unit_index]}"
 
     def _params(self) -> dict[str, str]:
-        return {
-            "pr": "ucpro",
-            "fr": "android",
-            **{
-                key: self.account[key]
-                for key in REQUIRED_PARAMS
-                if self.account.get(key)
-            },
-        }
+        params = {"pr": "ucpro", "fr": "android"}
+        for aliases in PARAM_ALIASES.values():
+            # Prefer the newer ``_wg`` name when the entry was captured
+            # with it; fall back to the legacy name otherwise.
+            for alias in reversed(aliases):
+                if self.account.get(alias):
+                    params[alias] = self.account[alias]
+                    break
+        return params
 
     def _captured_url(self, endpoint_name: str) -> str:
         """Return the captured URL from the secret for a growth request.
@@ -216,7 +247,17 @@ class Quark:
                 if method == "GET" and status in (429, 500, 502, 503, 504) and attempt < attempts:
                     time.sleep(2 ** (attempt - 1) + random.uniform(0, 1))
                     continue
-                raise QuarkAPIError(f"{stage}请求失败（HTTP {status or 'unknown'}）") from exc
+                detail = ""
+                try:
+                    body = exc.response.json() if exc.response is not None else None
+                except ValueError:
+                    body = None
+                if isinstance(body, dict):
+                    detail = _api_error_message(body, "")[:200]
+                suffix = f"：{detail}" if detail else ""
+                raise QuarkAPIError(
+                    f"{stage}请求失败（HTTP {status or 'unknown'}{suffix}）"
+                ) from exc
             except ValueError as exc:
                 raise QuarkAPIError(f"{stage}返回了无法解析的数据") from exc
         raise QuarkAPIError(f"{stage}重试耗尽")
@@ -304,6 +345,7 @@ def main(
         heading = f"🙍🏻‍♂️ 第 {index} 个账号"
         try:
             account = parse_account(entry, index)
+            print(f"账号格式：{describe_account_format(account)}")
             result = quark_factory(account).do_sign()
             results.append(f"{heading}\n{result}")
         except (ConfigError, QuarkAPIError, KeyError, TypeError, ValueError) as exc:
