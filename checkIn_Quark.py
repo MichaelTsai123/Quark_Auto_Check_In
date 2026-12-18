@@ -4,8 +4,10 @@ The script accepts one or more account entries from ``COOKIE_QUARK``. Accounts
 may be separated by a newline or ``&&``. Both the legacy kps/sign/vcode format
 and the newer captured-URL format are supported. Newer captured URLs name the
 parameters ``kps_wg``/``sign_wg`` instead of ``kps``/``sign``; when a captured
-URL is present, that complete URL is used exactly as captured, without
-renaming or reconstructing any parameters.
+URL is present, that complete URL is used exactly as captured first, without
+renaming or reconstructing any parameters.  Only if Quark rejects it with
+HTTP 401 (``require login [guest]``) does the script fall back to the same
+credentials under their legacy ``kps``/``sign`` names.
 """
 
 from __future__ import annotations
@@ -156,6 +158,7 @@ class Quark:
         timeout: int = 20,
     ) -> None:
         self.account = account
+        self._auth_mode: str | None = None
         if session is None:
             session = requests.Session()
             session.headers.update(
@@ -193,37 +196,101 @@ class Quark:
                     break
         return params
 
-    def _captured_url(self, endpoint_name: str) -> str:
+    def _canonical_params(self) -> dict[str, str]:
+        """Credentials under legacy kps/sign/vcode names, from kps_wg/sign_wg."""
+        captured_query: dict[str, str] = {}
+        captured_url = self.account.get("url", "").strip()
+        if captured_url:
+            for part in urlparse(captured_url).query.split("&"):
+                key, separator, value = part.partition("=")
+                if separator and key not in captured_query:
+                    captured_query[unquote(key)] = unquote(value)
+        extracted = extract_params(captured_url) if captured_url else {}
+        params = {
+            "pr": captured_query.get("pr") or "ucpro",
+            "fr": captured_query.get("fr") or "android",
+        }
+        for name in REQUIRED_PARAMS:
+            value = self.account.get(name) or extracted.get(name)
+            if value:
+                params[name] = value
+        for extra in ("kp", "kps_ext"):
+            if captured_query.get(extra):
+                params[extra] = captured_query[extra]
+        return params
+
+    def _captured_url(self, endpoint_name: str, swap_path: bool = False) -> str:
         """Return the captured URL from the secret for a growth request.
 
         The complete URL is used exactly as captured for the info query:
         scheme, host, path and the entire query string (``kps_wg``,
         ``sign_wg`` and every other captured parameter, in its original
         encoding and order) pass through verbatim, with no parameters
-        renamed or reconstructed.  For the sign request only the final
-        path segment changes to ``sign`` (``.../growth/info`` or
-        ``.../growth/reward`` becomes ``.../growth/sign``), keeping the
-        captured prefix and query string untouched.
+        renamed or reconstructed.  For the sign request (or when
+        ``swap_path`` is set) only the final path segment changes to the
+        endpoint name (``.../growth/reward`` becomes ``.../growth/info``
+        or ``.../growth/sign``), keeping the captured prefix and query
+        string untouched.
         """
         captured_url = self.account["url"].strip()
-        if endpoint_name == "info":
+        if endpoint_name == "info" and not swap_path:
             return captured_url
         captured = urlparse(captured_url)
         path = captured.path.rstrip("/")
         for suffix in ("/info", "/reward", "/sign"):
             if path.endswith(suffix):
-                path = path[: -len(suffix)] + "/sign"
+                path = path[: -len(suffix)] + "/" + endpoint_name
                 break
         else:
-            path = urlparse(SIGN_URL).path
+            path = urlparse(INFO_URL if endpoint_name == "info" else SIGN_URL).path
         return captured._replace(path=path, fragment="").geturl()
 
     def _growth_request(self, method: str, endpoint_url: str, **kwargs) -> dict:
         captured_url = self.account.get("url", "").strip()
+        endpoint_name = endpoint_url.rsplit("/", 1)[-1]
+        variants: list[tuple[str, str, dict]] = []
         if captured_url and urlparse(captured_url).query:
-            endpoint_name = endpoint_url.rsplit("/", 1)[-1]
-            return self._request(method, self._captured_url(endpoint_name), **kwargs)
-        return self._request(method, endpoint_url, params=self._params(), **kwargs)
+            # 1. The complete captured URL, exactly as provided.
+            variants.append(("captured", self._captured_url(endpoint_name), {}))
+            # 2. Same captured prefix and query, endpoint segment swapped.
+            variants.append(
+                ("captured_path", self._captured_url(endpoint_name, swap_path=True), {})
+            )
+            # 3. Legacy endpoint with kps/sign/vcode names (from _wg).
+            variants.append(
+                ("canonical", endpoint_url, {"params": self._canonical_params()})
+            )
+        else:
+            variants.append(("params", endpoint_url, {"params": self._params()}))
+        # Drop duplicates, then try the mode that already worked first.
+        seen: set[tuple[str, tuple]] = set()
+        unique_variants = []
+        for mode, url, extra in variants:
+            key = (url, tuple(sorted(extra.get("params", {}).items())))
+            if key not in seen:
+                seen.add(key)
+                unique_variants.append((mode, url, extra))
+        unique_variants.sort(key=lambda item: item[0] != self._auth_mode)
+        labels = {
+            "captured": "抓包网址原样",
+            "captured_path": "抓包网址换端点",
+            "canonical": "kps/sign 参数",
+            "params": "字段参数",
+        }
+        for position, (mode, url, extra) in enumerate(unique_variants):
+            try:
+                payload = self._request(method, url, **extra, **kwargs)
+            except QuarkAPIError as exc:
+                is_last = position == len(unique_variants) - 1
+                if is_last or "HTTP 401" not in str(exc):
+                    raise
+                print(f"⚠️ {labels[mode]}方式返回 HTTP 401，尝试下一种方式")
+                continue
+            if self._auth_mode != mode:
+                print(f"✅ 使用{labels[mode]}方式请求成功")
+            self._auth_mode = mode
+            return payload
+        raise QuarkAPIError("签到请求失败")
 
     def _request(self, method: str, url: str, **kwargs) -> dict:
         stage = "查询签到状态" if method == "GET" else "提交签到"
