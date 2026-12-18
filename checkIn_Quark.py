@@ -282,9 +282,9 @@ class Quark:
                 payload = self._request(method, url, **extra, **kwargs)
             except QuarkAPIError as exc:
                 is_last = position == len(unique_variants) - 1
-                if is_last or "HTTP 401" not in str(exc):
+                if is_last or not any(code in str(exc) for code in ("HTTP 401", "HTTP 403", "HTTP 404")):
                     raise
-                print(f"⚠️ {labels[mode]}方式返回 HTTP 401，尝试下一种方式")
+                print(f"⚠️ {labels[mode]}方式失败（{exc}），尝试下一种方式")
                 continue
             if self._auth_mode != mode:
                 print(f"✅ 使用{labels[mode]}方式请求成功")
