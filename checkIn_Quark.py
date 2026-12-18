@@ -2,7 +2,10 @@
 
 The script accepts one or more account entries from ``COOKIE_QUARK``. Accounts
 may be separated by a newline or ``&&``. Both the legacy kps/sign/vcode format
-and the newer captured-URL format are supported.
+and the newer captured-URL format are supported. Newer captured URLs name the
+parameters ``kps_wg``/``sign_wg`` instead of ``kps``/``sign``; when a captured
+URL is present, its query string is sent exactly as captured, without renaming
+or reconstructing any parameters.
 """
 
 from __future__ import annotations
@@ -21,6 +24,13 @@ import requests
 INFO_URL = "https://drive-m.quark.cn/1/clouddrive/capacity/growth/info"
 SIGN_URL = "https://drive-m.quark.cn/1/clouddrive/capacity/growth/sign"
 REQUIRED_PARAMS = ("kps", "sign", "vcode")
+# Newer Quark URLs carry the same credentials under ``_wg`` names: ``kps``
+# falls back to ``kps_wg`` and ``sign`` to ``sign_wg`` when parsing.
+PARAM_ALIASES = {
+    "kps": ("kps", "kps_wg"),
+    "sign": ("sign", "sign_wg"),
+    "vcode": ("vcode", "vcode_wg"),
+}
 
 
 class ConfigError(ValueError):
@@ -33,16 +43,13 @@ class QuarkAPIError(RuntimeError):
 
 def send(title: str, message: str) -> None:
     """Print a notification-compatible summary."""
-
     print(f"{title}:\n{message}")
 
 
 def split_account_entries(raw_value: str | None) -> list[str]:
     """Split COOKIE_QUARK into non-empty account entries."""
-
     if not raw_value or not raw_value.strip():
         raise ConfigError("未配置 COOKIE_QUARK，或变量内容为空")
-
     entries = [entry.strip() for entry in re.split(r"\r?\n|&&", raw_value)]
     entries = [entry for entry in entries if entry]
     if not entries:
@@ -52,7 +59,6 @@ def split_account_entries(raw_value: str | None) -> list[str]:
 
 def extract_params(url: str) -> dict[str, str]:
     """Extract the credentials used by the mobile growth API from a URL."""
-
     # Quark credentials may contain literal "+" characters.  parse_qs() treats
     # "+" as a space (application/x-www-form-urlencoded semantics), which
     # corrupts newer captured URLs.  Split the raw query ourselves and apply
@@ -67,36 +73,47 @@ def extract_params(url: str) -> dict[str, str]:
         key = unquote(key)
         if key not in query:
             query[key] = unquote(value)
-
-    return {name: query.get(name, "") for name in REQUIRED_PARAMS}
+    return {
+        name: next((query[alias] for alias in aliases if query.get(alias)), "")
+        for name, aliases in PARAM_ALIASES.items()
+    }
 
 
 def parse_account(entry: str, index: int) -> dict[str, str]:
     """Parse and validate one account entry."""
-
     account: dict[str, str] = {}
     for field in entry.split(";"):
         field = field.strip()
         if not field:
             continue
+        if field.lower().startswith(("http://", "https://")):
+            # A bare captured URL, without a ``url=`` prefix.
+            account["url"] = field
+            continue
         if "=" not in field:
             raise ConfigError(f"第 {index} 个账号存在无效字段：{field}")
         key, value = field.split("=", 1)
-        key = key.strip()
+        key = key.strip().lower()
+        for name, aliases in PARAM_ALIASES.items():
+            if key in aliases:
+                key = name
+                break
         if not key:
             raise ConfigError(f"第 {index} 个账号存在空字段名")
         account[key] = value.strip()
-
-    if "url" in account:
+    if account.get("url"):
         for key, value in extract_params(account["url"]).items():
-            account.setdefault(key, value)
-
-    missing = [key for key in REQUIRED_PARAMS if not account.get(key)]
+            if value and not account.get(key):
+                account[key] = value
+    # With a captured URL the request replays that URL as provided, so
+    # ``vcode`` is not required separately; newer URLs may only carry
+    # ``kps_wg``/``sign_wg``.  The field-only format still needs all three.
+    required_params = ("kps", "sign") if account.get("url") else REQUIRED_PARAMS
+    missing = [key for key in required_params if not account.get(key)]
     if missing:
         raise ConfigError(
             f"第 {index} 个账号缺少必要参数：{', '.join(missing)}"
         )
-
     account.setdefault("user", f"账号{index}")
     return account
 
@@ -138,8 +155,31 @@ class Quark:
         return {
             "pr": "ucpro",
             "fr": "android",
-            **{key: self.account[key] for key in REQUIRED_PARAMS},
+            **{
+                key: self.account[key]
+                for key in REQUIRED_PARAMS
+                if self.account.get(key)
+            },
         }
+
+    def _endpoint_url(self, endpoint_url: str) -> str:
+        """Return the captured URL with only the growth endpoint path swapped.
+
+        The complete URL from the secret is used as provided: scheme, host
+        and the entire query string (``kps_wg``, ``sign_wg`` and every other
+        captured parameter, in its original encoding and order) pass through
+        verbatim.  Only the path changes between the info and sign
+        endpoints; no parameters are renamed or reconstructed.
+        """
+        captured = urlparse(self.account["url"].strip())
+        endpoint = urlparse(endpoint_url)
+        return captured._replace(path=endpoint.path, fragment="").geturl()
+
+    def _growth_request(self, method: str, endpoint_url: str, **kwargs) -> dict:
+        captured_url = self.account.get("url", "").strip()
+        if captured_url and urlparse(captured_url).query:
+            return self._request(method, self._endpoint_url(endpoint_url), **kwargs)
+        return self._request(method, endpoint_url, params=self._params(), **kwargs)
 
     def _request(self, method: str, url: str, **kwargs) -> dict:
         stage = "查询签到状态" if method == "GET" else "提交签到"
@@ -169,17 +209,16 @@ class Quark:
         raise QuarkAPIError(f"{stage}重试耗尽")
 
     def get_growth_info(self) -> dict:
-        payload = self._request("GET", INFO_URL, params=self._params())
+        payload = self._growth_request("GET", INFO_URL)
         data = payload.get("data")
         if not isinstance(data, dict):
             raise QuarkAPIError(_api_error_message(payload, "获取成长信息失败"))
         return data
 
     def get_growth_sign(self) -> int | float:
-        payload = self._request(
+        payload = self._growth_request(
             "POST",
             SIGN_URL,
-            params=self._params(),
             json={"sign_cyclic": True},
         )
         data = payload.get("data")
@@ -192,7 +231,6 @@ class Quark:
         cap_sign = growth_info.get("cap_sign")
         if not isinstance(cap_sign, dict):
             raise QuarkAPIError("成长信息中缺少 cap_sign 字段")
-
         user = self.account["user"]
         vip_label = "88VIP" if growth_info.get("88VIP") else "普通用户"
         total_capacity = growth_info.get("total_capacity", 0)
@@ -200,13 +238,11 @@ class Quark:
         accumulated = composition.get("sign_reward", 0)
         progress = cap_sign.get("sign_progress", "?")
         target = cap_sign.get("sign_target", "?")
-
         lines = [
             f"{vip_label} {user}",
             f"💾 网盘总容量：{self.convert_bytes(total_capacity)}，"
             f"签到累计容量：{self.convert_bytes(accumulated)}",
         ]
-
         if cap_sign.get("sign_daily"):
             reward = cap_sign.get("sign_daily_reward", 0)
             lines.append(
@@ -231,7 +267,6 @@ class Quark:
                 f"✅ 签到成功 +{self.convert_bytes(reward)}，"
                 f"连签进度（{next_progress}/{target}）"
             )
-
         return "\n".join(lines)
 
 
@@ -240,22 +275,18 @@ def main(
     quark_factory: Callable[[dict[str, str]], Quark] | None = None,
 ) -> int:
     """Run every configured account and return a process-compatible exit code."""
-
     print("----------夸克网盘开始签到----------")
     if cookie_value is None:
         cookie_value = os.getenv("COOKIE_QUARK")
     quark_factory = quark_factory or Quark
-
     try:
         entries = split_account_entries(cookie_value)
     except ConfigError as exc:
         print(f"❌ {exc}")
         return 2
-
     print(f"✅ 检测到共 {len(entries)} 个夸克账号\n")
     results: list[str] = []
     failures = 0
-
     for index, entry in enumerate(entries, start=1):
         heading = f"🙍🏻‍♂️ 第 {index} 个账号"
         try:
@@ -268,7 +299,6 @@ def main(
         except Exception as exc:  # Keep later accounts running on unexpected errors.
             failures += 1
             results.append(f"{heading}\n❌ 未知错误：{type(exc).__name__}")
-
     summary = "\n\n".join(results)
     send("夸克自动签到", summary)
     print(
