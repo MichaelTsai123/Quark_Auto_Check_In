@@ -4,8 +4,8 @@ The script accepts one or more account entries from ``COOKIE_QUARK``. Accounts
 may be separated by a newline or ``&&``. Both the legacy kps/sign/vcode format
 and the newer captured-URL format are supported. Newer captured URLs name the
 parameters ``kps_wg``/``sign_wg`` instead of ``kps``/``sign``; when a captured
-URL is present, its query string is sent exactly as captured, without renaming
-or reconstructing any parameters.
+URL is present, that complete URL is used exactly as captured, without
+renaming or reconstructing any parameters.
 """
 
 from __future__ import annotations
@@ -162,23 +162,36 @@ class Quark:
             },
         }
 
-    def _endpoint_url(self, endpoint_url: str) -> str:
-        """Return the captured URL with only the growth endpoint path swapped.
+    def _captured_url(self, endpoint_name: str) -> str:
+        """Return the captured URL from the secret for a growth request.
 
-        The complete URL from the secret is used as provided: scheme, host
-        and the entire query string (``kps_wg``, ``sign_wg`` and every other
-        captured parameter, in its original encoding and order) pass through
-        verbatim.  Only the path changes between the info and sign
-        endpoints; no parameters are renamed or reconstructed.
+        The complete URL is used exactly as captured for the info query:
+        scheme, host, path and the entire query string (``kps_wg``,
+        ``sign_wg`` and every other captured parameter, in its original
+        encoding and order) pass through verbatim, with no parameters
+        renamed or reconstructed.  For the sign request only the final
+        path segment changes to ``sign`` (``.../growth/info`` or
+        ``.../growth/reward`` becomes ``.../growth/sign``), keeping the
+        captured prefix and query string untouched.
         """
-        captured = urlparse(self.account["url"].strip())
-        endpoint = urlparse(endpoint_url)
-        return captured._replace(path=endpoint.path, fragment="").geturl()
+        captured_url = self.account["url"].strip()
+        if endpoint_name == "info":
+            return captured_url
+        captured = urlparse(captured_url)
+        path = captured.path.rstrip("/")
+        for suffix in ("/info", "/reward", "/sign"):
+            if path.endswith(suffix):
+                path = path[: -len(suffix)] + "/sign"
+                break
+        else:
+            path = urlparse(SIGN_URL).path
+        return captured._replace(path=path, fragment="").geturl()
 
     def _growth_request(self, method: str, endpoint_url: str, **kwargs) -> dict:
         captured_url = self.account.get("url", "").strip()
         if captured_url and urlparse(captured_url).query:
-            return self._request(method, self._endpoint_url(endpoint_url), **kwargs)
+            endpoint_name = endpoint_url.rsplit("/", 1)[-1]
+            return self._request(method, self._captured_url(endpoint_name), **kwargs)
         return self._request(method, endpoint_url, params=self._params(), **kwargs)
 
     def _request(self, method: str, url: str, **kwargs) -> dict:
